@@ -19,6 +19,7 @@ jobs:
   ufbt-build:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - name: release channel
@@ -33,7 +34,7 @@ jobs:
             asset-name: creature_scanner_mntm
           - name: Momentum dev
             sdk-index-url: https://up.momentum-fw.dev/firmware/directory.json
-            sdk-channel: development
+            sdk-channel: dev
             asset-name: creature_scanner_mntm_dev
           # You can add unofficial channels here. See ufbt action docs for more info.
     name: 'ufbt: Build for ${{ matrix.name }}'
