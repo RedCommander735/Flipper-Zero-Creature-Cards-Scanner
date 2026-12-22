@@ -74,6 +74,47 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Build release body
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          {
+            tag_type="$(git for-each-ref "refs/tags/${TAG}" --format='%(objecttype)')"
+            if [ "$tag_type" = "tag" ]; then
+              tag_message="$(git for-each-ref "refs/tags/${TAG}" --format='%(contents)')"
+              if [ -n "$tag_message" ]; then
+                printf '%s\n\n' "$tag_message"
+              fi
+            fi
+
+            previous_tag="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+            if [ -n "$previous_tag" ]; then
+              range="${previous_tag}..${TAG}"
+            else
+              range="${TAG}"
+            fi
+
+            printf '## Changelog\n\n'
+            changes="$(git log --no-merges --pretty=format:'- %s (%h)' "$range")"
+            if [ -n "$changes" ]; then
+              printf '%s\n\n' "$changes"
+            else
+              printf -- '- No changes\n\n'
+            fi
+
+            printf '## Downloads\n\n'
+            printf -- '- `creature_scanner.fap` — Official firmware (stable/release)\n'
+            printf -- '- `creature_scanner_dev.fap` — Official firmware (dev channel)\n'
+            printf -- '- `creature_scanner_mntm.fap` — Momentum firmware (stable)\n'
+            printf -- '- `creature_scanner_mntm_dev.fap` — Momentum firmware (dev)\n'
+          } > release-body.md
+          cat release-body.md
       - name: Download release assets
         uses: actions/download-artifact@v4
         with:
@@ -85,12 +126,7 @@ jobs:
         with:
           name: "Release ${{ github.ref_name }}"
           tag_name: ${{ github.ref_name }}
-          body: |
-            Downloads:
-            - `creature_scanner.fap` — Official firmware (stable/release)
-            - `creature_scanner_dev.fap` — Official firmware (dev channel)
-            - `creature_scanner_mntm.fap` — Momentum firmware (stable)
-            - `creature_scanner_mntm_dev.fap` — Momentum firmware (dev)
+          body_path: release-body.md
           generate_release_notes: true
           files: release-assets/*.fap
           fail_on_unmatched_files: true
