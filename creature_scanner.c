@@ -21,10 +21,15 @@
 
 #define TAG "CreatureScanner"
 #define FOLDER          "/ext/nfc/creatures"
-#define NAME_START_PAGE 207   // ASCII phrase begins here (after 2 leading 0x00 bytes)
-#define NAME_END_PAGE   213   // inclusive, phrase terminated by 0x00 padding
 #define TOTAL_PAGES     231   // NTAG216
 #define MAX_FILES       128   // playback list capacity (heap-allocated)
+
+// Creature card NDEF layout (https://creaturecards.de/docs)
+#define CARD_TYPE            "mysteryhack.com:cc1"
+#define CARD_TYPE_LEN        19
+#define PAYLOAD_NAME_OFFSET  731
+#define PAYLOAD_NAME_BYTES   18
+#define NAME_CHARS           24
 
 #define READ_DONE_FLAG     (1u << 0)
 #define READ_FAIL_FLAG     (1u << 1)
@@ -545,13 +550,80 @@ static bool app_navigation_cb(void* ctx) {
 }
 
 #if ENABLE_WORKER
-// ---------------------------------------------------------------- Card ID naming
+// ---------------------------------------------------------------- Card naming
+// Reduced 6-bit alphabet used for creature names (64 characters).
+static const char creature_alphabet[] =
+    " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-";
+
 // Build the card ID from page 12 bytes 0-1, formatted as uppercase hex in
 // file byte order: Bill -> "D08C", Angy Bill -> "5CF9", Tina -> "1553".
+// Used as a fallback if the card does not contain a decodable name.
 static void make_card_id(App* app) {
     uint8_t b0 = tag_data.pages[12][0];
     uint8_t b1 = tag_data.pages[12][1];
     snprintf(app->name, sizeof(app->name), "%02X%02X", b0, b1);
+}
+
+// Decode the creature name from the NDEF record stored on the card.
+// Card memory: page 4 starts the Type 2 Tag TLV (0x03 0xFF len_hi len_lo),
+// followed by an external NDEF record of type "mysteryhack.com:cc1".
+// The name is 24 characters packed at 6 bits each (LSB first) at payload
+// offset 731.
+static bool decode_creature_name(char* out, size_t out_len) {
+    const uint8_t* mem = &tag_data.pages[0][0];
+    const size_t mem_size = TOTAL_PAGES * 4;
+    const size_t tlv_offset = 4 * 4; // page 4
+
+    if(tlv_offset + 4 > mem_size || mem[tlv_offset] != 0x03 || mem[tlv_offset + 1] != 0xFF) {
+        return false;
+    }
+
+    size_t ndef_length = ((size_t)mem[tlv_offset + 2] << 8) | mem[tlv_offset + 3];
+    size_t ndef_offset = tlv_offset + 4;
+    if(ndef_length < 6 || ndef_offset + ndef_length > mem_size) return false;
+
+    const uint8_t* msg = mem + ndef_offset;
+    uint8_t header = msg[0];
+    uint8_t type_len = msg[1];
+    if(header & 0x10) return false; // short record is not used for creature cards
+    if(header & 0x08) return false; // NDEF ID field is not used
+    if((header & 0x07) != 0x04) return false; // external record type
+
+    size_t payload_len = ((size_t)msg[2] << 24) | ((size_t)msg[3] << 16) |
+                         ((size_t)msg[4] << 8) | msg[5];
+    size_t payload_start = 6 + type_len;
+    if(type_len != CARD_TYPE_LEN || payload_start + payload_len > ndef_length) {
+        return false;
+    }
+    for(size_t i = 0; i < CARD_TYPE_LEN; i++) {
+        if(msg[6 + i] != (uint8_t)CARD_TYPE[i]) return false;
+    }
+    if(payload_len < PAYLOAD_NAME_OFFSET + PAYLOAD_NAME_BYTES) return false;
+
+    const uint8_t* name_data = msg + payload_start + PAYLOAD_NAME_OFFSET;
+    char decoded[NAME_CHARS + 1];
+    for(size_t i = 0; i < NAME_CHARS; i++) {
+        size_t bit = i * 6;
+        size_t byte_index = bit / 8;
+        uint8_t shift = bit % 8;
+        uint16_t value = name_data[byte_index];
+        if(shift > 2) value |= (uint16_t)name_data[byte_index + 1] << 8;
+        decoded[i] = creature_alphabet[(value >> shift) & 0x3F];
+    }
+    decoded[NAME_CHARS] = '\0';
+
+    // Trim padding spaces from both ends.
+    size_t start = 0;
+    while(start < NAME_CHARS && decoded[start] == ' ') start++;
+    size_t end = NAME_CHARS;
+    while(end > start && decoded[end - 1] == ' ') end--;
+
+    size_t len = end - start;
+    if(len == 0 || out_len == 0) return false;
+    if(len >= out_len) len = out_len - 1;
+    memcpy(out, decoded + start, len);
+    out[len] = '\0';
+    return true;
 }
 
 static void sanitize(const char* in, char* out, size_t out_len) {
@@ -559,7 +631,7 @@ static void sanitize(const char* in, char* out, size_t out_len) {
     for(size_t i = 0; in[i] && o < out_len - 1; i++) {
         char c = in[i];
         if((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-           (c >= '0' && c <= '9') || c == ' ') {
+           (c >= '0' && c <= '9') || c == ' ' || c == '-') {
             out[o++] = c;
         } else {
             out[o++] = '_';
@@ -752,10 +824,14 @@ static int32_t scan_worker(void* ctx) {
             continue;
         }
 
-        // Build the file name from the card ID (page 12 bytes 0-1) instead of ASCII
-        make_card_id(app);
+        // Build the file name from the creature name stored on the card.
+        // Fall back to the card ID if the record is missing or malformed.
+        if(!decode_creature_name(app->name, sizeof(app->name))) {
+            FURI_LOG_W(TAG, "no creature name in card data, using card ID");
+            make_card_id(app);
+        }
 
-        // Sanitize and build the path (IDs are already clean hex, but guard anyway)
+        // Sanitize and build the path
         char safe[64];
         sanitize(app->name, safe, sizeof(safe));
         if(safe[0] == '\0') strlcpy(safe, "unnamed", sizeof(safe));
