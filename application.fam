@@ -5,6 +5,6 @@ App(
     entry_point="creature_scanner_app",
     requires=["nfc"],
     stack_size=4*1024,
-    fap_version="1.0.2",
+    fap_version="1.0.3",
     fap_icon="icon.png"
 )
