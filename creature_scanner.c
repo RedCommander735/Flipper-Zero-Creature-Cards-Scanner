@@ -106,6 +106,7 @@ static TagData tag_data;
 // Scan view model (accessed with with_view_model for thread safety)
 typedef struct {
     ScanState state;
+    char name[64];
 } ScanModel;
 
 // Playback view model
@@ -149,17 +150,23 @@ static void scan_view_draw_cb(Canvas* canvas, void* ctx) {
         canvas_draw_str(canvas, 8, 28, "Saved.");
         canvas_draw_str(canvas, 8, 46, "Scanning for next card...");
         break;
-    case ScanStateAskOverwrite:
-        canvas_draw_str(canvas, 8, 28, "File already exists.");
-        canvas_draw_str(canvas, 8, 40, "Overwrite it?");
+    case ScanStateAskOverwrite: {
+        char line[96];
+        snprintf(line, sizeof(line), "'%s' already exists,", model->name);
+        canvas_draw_str(canvas, 8, 28, line);
+        canvas_draw_str(canvas, 8, 40, "override?");
         elements_button_left(canvas, "Skip");
         elements_button_right(canvas, "Overwrite");
         break;
-    case ScanStateConfirmSave:
-        canvas_draw_str(canvas, 8, 28, "Save this card?");
+    }
+    case ScanStateConfirmSave: {
+        char line[80];
+        snprintf(line, sizeof(line), "Save '%s'", model->name);
+        canvas_draw_str(canvas, 8, 28, line);
         elements_button_left(canvas, "Discard");
         elements_button_right(canvas, "Save");
         break;
+    }
     case ScanStateFailed:
         canvas_draw_str(canvas, 8, 28, "Failed:");
         canvas_draw_str(canvas, 8, 42, "Retrying...");
@@ -170,7 +177,13 @@ static void scan_view_draw_cb(Canvas* canvas, void* ctx) {
 #if ENABLE_WORKER
 static void scan_view_set_state(App* app, ScanState state) {
     with_view_model(
-        app->view_scan, ScanModel * model, { model->state = state; }, true);
+        app->view_scan,
+        ScanModel * model,
+        {
+            model->state = state;
+            strlcpy(model->name, app->name, sizeof(model->name));
+        },
+        true);
 }
 #endif
 
@@ -555,52 +568,76 @@ static bool app_navigation_cb(void* ctx) {
 static const char creature_alphabet[] =
     " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-";
 
-// Build the card ID from page 12 bytes 0-1, formatted as uppercase hex in
-// file byte order: Bill -> "D08C", Angy Bill -> "5CF9", Tina -> "1553".
-// Used as a fallback if the card does not contain a decodable name.
-static void make_card_id(App* app) {
-    uint8_t b0 = tag_data.pages[12][0];
-    uint8_t b1 = tag_data.pages[12][1];
-    snprintf(app->name, sizeof(app->name), "%02X%02X", b0, b1);
-}
-
-// Decode the creature name from the NDEF record stored on the card.
+// Locate the creature payload inside the NDEF record stored on the card.
 // Card memory: page 4 starts the Type 2 Tag TLV (0x03 0xFF len_hi len_lo),
 // followed by an external NDEF record of type "mysteryhack.com:cc1".
-// The name is 24 characters packed at 6 bits each (LSB first) at payload
-// offset 731.
-static bool decode_creature_name(char* out, size_t out_len) {
+// Returns a pointer to the payload and stores its length, or NULL if the
+// record is missing or malformed.
+static const uint8_t* get_card_payload(size_t* payload_len_out) {
     const uint8_t* mem = &tag_data.pages[0][0];
     const size_t mem_size = TOTAL_PAGES * 4;
     const size_t tlv_offset = 4 * 4; // page 4
 
     if(tlv_offset + 4 > mem_size || mem[tlv_offset] != 0x03 || mem[tlv_offset + 1] != 0xFF) {
-        return false;
+        return NULL;
     }
 
     size_t ndef_length = ((size_t)mem[tlv_offset + 2] << 8) | mem[tlv_offset + 3];
     size_t ndef_offset = tlv_offset + 4;
-    if(ndef_length < 6 || ndef_offset + ndef_length > mem_size) return false;
+    if(ndef_length < 6 || ndef_offset + ndef_length > mem_size) return NULL;
 
     const uint8_t* msg = mem + ndef_offset;
     uint8_t header = msg[0];
     uint8_t type_len = msg[1];
-    if(header & 0x10) return false; // short record is not used for creature cards
-    if(header & 0x08) return false; // NDEF ID field is not used
-    if((header & 0x07) != 0x04) return false; // external record type
+    if(header & 0x10) return NULL; // short record is not used for creature cards
+    if(header & 0x08) return NULL; // NDEF ID field is not used
+    if((header & 0x07) != 0x04) return NULL; // external record type
 
     size_t payload_len = ((size_t)msg[2] << 24) | ((size_t)msg[3] << 16) |
                          ((size_t)msg[4] << 8) | msg[5];
     size_t payload_start = 6 + type_len;
     if(type_len != CARD_TYPE_LEN || payload_start + payload_len > ndef_length) {
-        return false;
+        return NULL;
     }
     for(size_t i = 0; i < CARD_TYPE_LEN; i++) {
-        if(msg[6 + i] != (uint8_t)CARD_TYPE[i]) return false;
+        if(msg[6 + i] != (uint8_t)CARD_TYPE[i]) return NULL;
     }
+
+    *payload_len_out = payload_len;
+    return msg + payload_start;
+}
+
+// Build the fallback card ID from the payload's Event ID and Creature ID,
+// formatted as uppercase hex: event 39C3, creature D08C -> "39C3-D08C".
+// Used if the card does not contain a decodable name.
+static void make_card_id(App* app) {
+    uint16_t event_id = 0;
+    uint16_t creature_id = 0;
+    size_t payload_len = 0;
+    const uint8_t* payload = get_card_payload(&payload_len);
+
+    if(payload && payload_len >= 5) {
+        event_id = ((uint16_t)payload[0] << 8) | payload[1];
+        creature_id = ((uint16_t)payload[3] << 8) | payload[4];
+    } else {
+        // Payload offset 0 starts at page 11 byte 1; offset 3 at page 12 byte 0.
+        event_id = ((uint16_t)tag_data.pages[11][1] << 8) | tag_data.pages[11][2];
+        creature_id = ((uint16_t)tag_data.pages[12][0] << 8) | tag_data.pages[12][1];
+    }
+
+    snprintf(app->name, sizeof(app->name), "%04X-%04X", event_id, creature_id);
+}
+
+// Decode the creature name from the NDEF record stored on the card.
+// The name is 24 characters packed at 6 bits each (LSB first) at payload
+// offset 731.
+static bool decode_creature_name(char* out, size_t out_len) {
+    size_t payload_len = 0;
+    const uint8_t* payload = get_card_payload(&payload_len);
+    if(!payload) return false;
     if(payload_len < PAYLOAD_NAME_OFFSET + PAYLOAD_NAME_BYTES) return false;
 
-    const uint8_t* name_data = msg + payload_start + PAYLOAD_NAME_OFFSET;
+    const uint8_t* name_data = payload + PAYLOAD_NAME_OFFSET;
     char decoded[NAME_CHARS + 1];
     for(size_t i = 0; i < NAME_CHARS; i++) {
         size_t bit = i * 6;
