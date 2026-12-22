@@ -6,8 +6,10 @@ name: "FAP: Build for multiple SDK sources"
 on:
   push:
     ## put your main branch name under "branches"
-    branches: 
-      - master 
+    branches:
+      - master
+    tags:
+      - '**'
   pull_request:
   schedule: 
     # do a build every day
@@ -19,10 +21,20 @@ jobs:
     strategy:
       matrix:
         include:
-          - name: dev channel
-            sdk-channel: dev
           - name: release channel
             sdk-channel: release
+            asset-name: creature_scanner
+          - name: dev channel
+            sdk-channel: dev
+            asset-name: creature_scanner_dev
+          - name: Momentum stable
+            sdk-index-url: https://up.momentum-fw.dev/firmware/directory.json
+            sdk-channel: release
+            asset-name: creature_scanner_mntm
+          - name: Momentum dev
+            sdk-index-url: https://up.momentum-fw.dev/firmware/directory.json
+            sdk-channel: development
+            asset-name: creature_scanner_mntm_dev
           # You can add unofficial channels here. See ufbt action docs for more info.
     name: 'ufbt: Build for ${{ matrix.name }}'
     steps:
@@ -33,9 +45,51 @@ jobs:
         id: build-app
         with:
           sdk-channel: ${{ matrix.sdk-channel }}
+          sdk-index-url: ${{ matrix.sdk-index-url }}
       - name: Upload app artifacts
         uses: actions/upload-artifact@v4
         with:
           # See ufbt action docs for other output variables
           name: ${{ github.event.repository.name }}-${{ steps.build-app.outputs.suffix }}
           path: ${{ steps.build-app.outputs.fap-artifacts }}
+      - name: Stage tagged release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          mkdir -p release-assets
+          fap="$(find dist -maxdepth 1 -name '*.fap' -print -quit)"
+          test -n "$fap"
+          cp "$fap" "release-assets/${{ matrix.asset-name }}.fap"
+      - name: Upload tagged release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset-name }}
+          path: release-assets/${{ matrix.asset-name }}.fap
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: ufbt-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-creature_scanner*
+          path: release-assets
+          merge-multiple: true
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Release ${{ github.ref_name }}"
+          tag_name: ${{ github.ref_name }}
+          body: |
+            Downloads:
+            - `creature_scanner.fap` — Official firmware (stable/release)
+            - `creature_scanner_dev.fap` — Official firmware (dev channel)
+            - `creature_scanner_mntm.fap` — Momentum firmware (stable)
+            - `creature_scanner_mntm_dev.fap` — Momentum firmware (dev)
+          generate_release_notes: true
+          files: release-assets/*.fap
+          fail_on_unmatched_files: true
